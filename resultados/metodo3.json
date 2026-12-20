@@ -1,0 +1,124 @@
+{
+  "metodo": "LLM local (qwen3:14b) com o conjunto de dados como contexto + OLS",
+  "config": {
+    "modelo": "qwen3:14b",
+    "num_ctx": 16384,
+    "temperatura": 0.0,
+    "pensar": false,
+    "linhas_contexto": 151,
+    "tokens_contexto_aprox": 1446
+  },
+  "execucao": {
+    "chamadas": 105,
+    "falhas": 0,
+    "retentativas": 0,
+    "segundos_total": 151.39000000000001,
+    "segundos_medio": 1.4418095238095239,
+    "tokens_prompt_medio": 4337.304761904762,
+    "tokens_saida_medio": 13.504761904761905
+  },
+  "exemplo_prompt": {
+    "sistema": "Você é um estatístico especialista em dados ausentes. Você recebe uma tabela de pacientes com dados completos e depois um paciente com alguns valores ausentes (marcados com ?). Estime cada valor ausente a partir dos padrões e relações entre as variáveis nessa tabela. Colunas: idade (anos), sexo (F/M), fumante (0=não, 1=sim), atividade_h_sem (horas de atividade física por semana), imc (kg/m2), colesterol (mg/dL), glicose (mg/dL). Responda somente com o JSON pedido, com números.",
+    "usuario_inicio": "Tabela de referência com 151 pacientes completos (CSV):\nidade,sexo,fumante,atividade_h_sem,imc,colesterol,glicose\n29,F,1,6.2,22.7,165.0,110.0\n58,F,0,0.9,24.7,234.0,135.0\n29,F,0,3.2,24.9,186.0,111.0\n29,F,0,4.7,18.4,173.0,114.0\n51,M,0,0.4,22.1,205.0,114.0\n74,M,0,1.6,30.3,224.0,155.0\n61,F,0,3.7,22.9,218.0,125.0\n67,M,0,0.8,23.7,186.0,140.0\n50,F,1,6.9,19.9,203.0,127.0\n43,F,0,2.7,30.5,211.0,156.0\n34,M,0,1.6,24.4,214.0,124.0\n64,M,1,6.6,22.1,181.0,142.0\n66,F,0,0.3,17.9,216.0,108.0\n47,M,0,3.9,16.7,207.0,129.0\n36,F,0,4.4,19.0,194.0,112.0\n29,F,0,3.0,26.7,190.0,105.0\n70,F,0,0.5,29.9,247.0,118.0\n67,F,0,1.0\n[...]",
+    "usuario_fim": "Paciente com valores ausentes:\nidade=47, sexo=M, fumante=0, atividade_h_sem=1.0, imc=?, colesterol=185, glicose=129\nEstime: imc. Devolva um JSON com exatamente essas chaves.",
+    "resposta": "{\"imc\": 23.4}"
+  },
+  "imputacao": {
+    "imc": {
+      "n": 33,
+      "rmse": 3.0075662163042303,
+      "mae": 2.496969696969697,
+      "vies": -0.5212121212121212,
+      "rmse_relativo_dp": 0.9344993238339255
+    },
+    "colesterol": {
+      "n": 47,
+      "rmse": 18.99552018856137,
+      "mae": 15.212765957446809,
+      "vies": 0.48936170212765956,
+      "rmse_relativo_dp": 0.9774021375321519
+    },
+    "glicose": {
+      "n": 39,
+      "rmse": 9.291573243177568,
+      "mae": 8.025641025641026,
+      "vies": 1.8717948717948718,
+      "rmse_relativo_dp": 0.8599838686482789
+    }
+  },
+  "modelo_previsao": {
+    "r2": 0.6720744372764396,
+    "coeficientes": [
+      {
+        "termo": "const",
+        "coef": 96.27330848261131,
+        "ep": 6.4060185700279755,
+        "p": 4.1891540077723593e-36,
+        "ic_inf": 83.65190205185618,
+        "ic_sup": 108.89471491336644
+      },
+      {
+        "termo": "idade",
+        "coef": 0.4115460625458619,
+        "ep": 0.04390220612135538,
+        "p": 6.507936472241423e-18,
+        "ic_inf": 0.32504809495380227,
+        "ic_sup": 0.49804403013792153
+      },
+      {
+        "termo": "sexo_M",
+        "coef": 3.016969955123809,
+        "ep": 0.9344221793607126,
+        "p": 0.0014234050447803391,
+        "ic_inf": 1.175932191230468,
+        "ic_sup": 4.85800771901715
+      },
+      {
+        "termo": "fumante",
+        "coef": 8.870857227200062,
+        "ep": 1.120301728145111,
+        "p": 9.927442296665073e-14,
+        "ic_inf": 6.663591781209474,
+        "ic_sup": 11.07812267319065
+      },
+      {
+        "termo": "atividade_h_sem",
+        "coef": -1.3040125963907938,
+        "ep": 0.23452864589904582,
+        "p": 7.388825210643684e-08,
+        "ic_inf": -1.7660907697816621,
+        "ic_sup": -0.8419344229999255
+      },
+      {
+        "termo": "imc",
+        "coef": 0.8612728013888,
+        "ep": 0.17047754001635262,
+        "p": 8.849987373641678e-07,
+        "ic_inf": 0.5253908028681009,
+        "ic_sup": 1.1971547999094991
+      },
+      {
+        "termo": "colesterol",
+        "coef": 0.08771438724002019,
+        "ep": 0.027677782877206552,
+        "p": 0.001734753390620654,
+        "ic_inf": 0.033182458714266096,
+        "ic_sup": 0.1422463157657743
+      },
+      {
+        "termo": "glicose",
+        "coef": 0.05827474429605396,
+        "ep": 0.04858912964244096,
+        "p": 0.23162036522114832,
+        "ic_inf": -0.03745759656901801,
+        "ic_sup": 0.15400708516112593
+      }
+    ]
+  },
+  "previsao": {
+    "rmse": 7.177352283644519,
+    "mae": 5.445830535904192,
+    "r2": 0.6592281506755029,
+    "n_teste": 60
+  }
+}
