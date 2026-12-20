@@ -1,7 +1,10 @@
 """
 Gera um conjunto de dados FICTÍCIO de saúde com valores ausentes (missing) nas variáveis numéricas.
 
-Saídas (pasta dados/):
+Uso:  python gerar_dados.py            (n = N_PADRAO de comum.py, hoje 2000)
+      python gerar_dados.py --n 5000  (qualquer tamanho; 20% vira teste)
+
+Saídas (pasta dados/n<N>/):
   dados_com_missing.csv  -> o que os métodos enxergam (com NaN)
   dados_verdade.csv      -> os valores verdadeiros, usados SOMENTE para avaliar a imputação
                             (no mundo real esse arquivo não existe; aqui ele permite medir o erro)
@@ -11,16 +14,14 @@ Mecanismo de ausência: MAR (Missing At Random) - a chance de faltar depende de 
   colesterol -> falta mais em fumantes
   glicose    -> falta mais em quem pratica pouca atividade física
 """
-from pathlib import Path
+import argparse
 
 import numpy as np
 import pandas as pd
 
-SEMENTE = 42
-N = 300
-N_TESTE = 60
+from comum import DADOS as PASTA, N, N_PADRAO, N_TESTE
 
-PASTA = Path(__file__).resolve().parent / 'dados'
+SEMENTE = 42
 
 
 def logistica(x):
@@ -28,8 +29,11 @@ def logistica(x):
 
 
 def main():
+    p = argparse.ArgumentParser(description='Gera os dados fictícios com ausência.')
+    p.add_argument('--n', type=int, default=N_PADRAO, help=f'tamanho da amostra (padrão {N_PADRAO})')
+    p.parse_args()
     rng = np.random.default_rng(SEMENTE)
-    PASTA.mkdir(exist_ok=True)
+    PASTA.mkdir(parents=True, exist_ok=True)
 
     idade = rng.integers(25, 76, N)
     sexo = rng.choice(['F', 'M'], N)
@@ -70,6 +74,7 @@ def main():
     verdade.to_csv(PASTA / 'dados_verdade.csv', index=False)
     com_missing.to_csv(PASTA / 'dados_com_missing.csv', index=False)
 
+    print('Pasta:', PASTA)
     print('Linhas:', N, '| treino:', (verdade.conjunto == 'treino').sum(), '| teste:', N_TESTE)
     print('Valores ausentes por variável:')
     print(com_missing[['imc', 'colesterol', 'glicose']].isna().sum().to_string())

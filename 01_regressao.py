@@ -7,6 +7,9 @@ Passos
   3. Imputação: regressão encadeada ajustada só no treino; preenche treino e teste.
   4. Regressão de previsão ajustada nos dados de treino já preenchidos (passo 3).
   5. Previsão no conjunto de teste e avaliação (imputação vs. verdade e previsão vs. pressão real).
+
+Uso: python 01_regressao.py          (n = N_PADRAO de comum.py)
+     python 01_regressao.py --n 300   (outro tamanho; gere os dados antes com gerar_dados.py --n 300)
 """
 import matplotlib
 matplotlib.use('Agg')

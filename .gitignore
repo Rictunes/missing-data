@@ -1,4 +1,4 @@
 __pycache__/
 *.pyc
 .venv/
-resultados/metodo3_log.txt
+resultados/*/metodo3_log.txt

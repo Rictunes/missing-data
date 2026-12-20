@@ -1,4 +1,15 @@
-"""Funções compartilhadas pelas três rotinas (leitura, modelo de previsão, métricas e imputação por regressão)."""
+"""Funções compartilhadas pelas três rotinas (leitura, modelo de previsão, métricas e imputação por regressão).
+
+TAMANHO DA AMOSTRA
+  Todas as rotinas aceitam --n (padrão N_PADRAO). Cada tamanho tem suas próprias pastas:
+    dados/n<N>/       -> dados gerados por gerar_dados.py --n <N>
+    resultados/n<N>/  -> resultados, figuras e o PDF Relatorio_Missing_Data_n<N>.pdf
+  Assim, rodar com outro tamanho nunca apaga os resultados anteriores. Exemplo:
+    python gerar_dados.py --n 5000
+    python 01_regressao.py --n 5000
+    ...
+"""
+import argparse
 import json
 from pathlib import Path
 
@@ -7,9 +18,27 @@ import pandas as pd
 import statsmodels.api as sm
 from statsmodels.stats.outliers_influence import variance_inflation_factor
 
+N_PADRAO = 2000          # tamanho da amostra usado quando --n não é informado
+PROPORCAO_TESTE = 0.20   # fração das linhas separada para teste
+
+
+def ler_tamanho():
+    """Lê --n da linha de comando (ignora os demais argumentos, que cada rotina trata)."""
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument('--n', type=int, default=N_PADRAO)
+    n = p.parse_known_args()[0].n
+    if n < 50:
+        raise SystemExit('--n precisa ser pelo menos 50.')
+    return n
+
+
+N = ler_tamanho()
+N_TESTE = int(round(N * PROPORCAO_TESTE))
+N_TREINO = N - N_TESTE
+
 RAIZ = Path(__file__).resolve().parent
-DADOS = RAIZ / 'dados'
-RESULTADOS = RAIZ / 'resultados'
+DADOS = RAIZ / 'dados' / f'n{N}'
+RESULTADOS = RAIZ / 'resultados' / f'n{N}'
 FIGURAS = RESULTADOS / 'figuras'
 
 ALVO = 'pressao_sistolica'
@@ -26,8 +55,9 @@ def preparar(df):
 
 
 def carregar():
-    RESULTADOS.mkdir(exist_ok=True)
-    FIGURAS.mkdir(exist_ok=True)
+    if not (DADOS / 'dados_com_missing.csv').exists():
+        raise SystemExit(f'Não há dados para n={N} em {DADOS}. Rode antes: python gerar_dados.py --n {N}')
+    FIGURAS.mkdir(parents=True, exist_ok=True)
     dados = preparar(pd.read_csv(DADOS / 'dados_com_missing.csv'))
     verdade = preparar(pd.read_csv(DADOS / 'dados_verdade.csv'))
     return dados, verdade

@@ -6,19 +6,22 @@ aprendizado" (in-context learning, sem treino), consegue preencher os valores au
 (ou melhor que) os métodos estatísticos?
 
 Passos
-  1. Monta o contexto: todas as linhas COMPLETAS do treino (sem a pressão, como nos outros métodos).
+  1. Monta o contexto: as linhas COMPLETAS do treino (sem a pressão, como nos outros métodos). Se todas
+     não couberem na janela de contexto (num_ctx), mede quantos tokens cada linha ocupa e usa uma amostra
+     aleatória com o máximo de linhas que cabe (a escolha fica registrada no metodo3.json e no PDF).
   2. Para cada linha com ausência (treino e teste), pergunta ao modelo os valores que faltam.
      A resposta é forçada a JSON pelo parâmetro "format" do Ollama (mesmo padrão do Agent Office).
   3. Valida a resposta (número dentro de uma faixa plausível); refaz até 2 vezes; se falhar, usa a média
      do treino e registra a falha.
   4. Ajusta a mesma regressão de previsão nos dados preenchidos e avalia no teste.
 
-As respostas ficam em resultados/metodo3_cache.jsonl: se a execução parar, rode de novo que ela continua
+As respostas ficam em resultados/n<N>/metodo3_cache.jsonl: se a execução parar, rode de novo que ela continua
 de onde parou. Para refazer do zero, apague esse arquivo.
 
 Uso (PowerShell, com o Ollama aberto):
-  python 03_llm_ollama.py
-  python 03_llm_ollama.py --modelo qwen3:14b --contexto 16384 --temperatura 0
+  python 03_llm_ollama.py                       (n = N_PADRAO de comum.py)
+  python 03_llm_ollama.py --n 300               (usa dados/n300 e resultados/n300)
+  python 03_llm_ollama.py --modelo qwen3:14b --contexto 24576 --temperatura 0
 """
 import argparse
 import json
@@ -31,7 +34,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 
-from comum import (ALVO, CASAS, COM_MISSING, FIGURAS, RESULTADOS, ajustar_previsao, carregar,
+from comum import (ALVO, CASAS, COM_MISSING, FIGURAS, N, N_PADRAO, RESULTADOS, ajustar_previsao, carregar,
                    metricas_imputacao, metricas_previsao, prever, salvar_json, tabela_coeficientes)
 
 COLUNAS_CONTEXTO = ['idade', 'sexo', 'fumante', 'atividade_h_sem', 'imc', 'colesterol', 'glicose']
@@ -98,6 +101,19 @@ def esquema(faltam):
             'required': list(faltam), 'additionalProperties': False}
 
 
+def medir_tokens_por_linha(ollama, modelo, completos, opcoes, amostra=60):
+    """Conta, no próprio Ollama, quantos tokens uma linha da tabela ocupa (diferença entre dois prompts)."""
+    linhas = completos.head(min(amostra, len(completos)))
+    contagens = []
+    for k in (len(linhas) // 2, len(linhas)):
+        r = ollama.requisitar('/api/generate', {'model': modelo, 'prompt': texto_contexto(linhas.head(k)),
+                                                 'stream': False, 'raw': True,
+                                                 'options': {**opcoes, 'num_predict': 1}})
+        contagens.append(r.get('prompt_eval_count') or 0)
+    por_linha = (contagens[1] - contagens[0]) / (len(linhas) - len(linhas) // 2)
+    return max(por_linha, 1.0) * 1.05            # 5% de folga
+
+
 def ler_cache():
     if not CACHE.exists():
         return {}
@@ -113,12 +129,17 @@ def ler_cache():
 # ---------------------------------------------------------------------------------- principal
 def main():
     p = argparse.ArgumentParser()
+    p.add_argument('--n', type=int, default=N_PADRAO, help=f'tamanho da amostra (padrão {N_PADRAO})')
     p.add_argument('--modelo', default='qwen3:14b')
     p.add_argument('--url', default='http://127.0.0.1:11434')
-    p.add_argument('--contexto', type=int, default=16384, help='num_ctx do Ollama')
+    p.add_argument('--contexto', type=int, default=24576,
+                   help='num_ctx do Ollama (24576 cabe em 16 GB de VRAM com o qwen3:14b)')
     p.add_argument('--temperatura', type=float, default=0.0)
     p.add_argument('--pensar', action='store_true', help='liga o modo "thinking" do Qwen3 (bem mais lento)')
-    p.add_argument('--linhas-contexto', type=int, default=0, help='0 = todas as linhas completas do treino')
+    p.add_argument('--linhas-contexto', type=int, default=0,
+                   help='0 = automático: todas as linhas completas do treino ou o máximo que couber no contexto')
+    p.add_argument('--reserva', type=int, default=1200,
+                   help='tokens reservados para instruções, paciente e resposta')
     args = p.parse_args()
 
     dados, verdade = carregar()
@@ -129,14 +150,22 @@ def main():
     if args.modelo not in instalados:
         raise SystemExit(f'O modelo {args.modelo} não está instalado. Instalados: {", ".join(instalados)}')
 
-    completos = dados[treino].dropna(subset=COM_MISSING)
-    if args.linhas_contexto:
-        completos = completos.sample(min(args.linhas_contexto, len(completos)), random_state=7)
-    contexto = texto_contexto(completos)
-    faixa = {v: (completos[v].min() * 0.6, completos[v].max() * 1.4) for v in COM_MISSING}
-    medias = {v: float(completos[v].mean()) for v in COM_MISSING}
+    todos_completos = dados[treino].dropna(subset=COM_MISSING)
     opcoes = {'num_ctx': args.contexto, 'num_predict': 256, 'temperature': args.temperatura, 'seed': 42}
-    print(f'Contexto: {len(completos)} linhas (~{len(contexto) // 3} tokens). Modelo: {args.modelo}')
+    tokens_por_linha = medir_tokens_por_linha(ollama, args.modelo, todos_completos, opcoes)
+    cabem = int((args.contexto - args.reserva) // tokens_por_linha)
+    alvo = args.linhas_contexto or cabem
+    if args.linhas_contexto and args.linhas_contexto > cabem:
+        print(f'Aviso: {args.linhas_contexto} linhas não cabem em num_ctx={args.contexto}; usando {cabem}.')
+        alvo = cabem
+    completos = (todos_completos if alvo >= len(todos_completos)
+                 else todos_completos.sample(alvo, random_state=7).sort_values('id'))
+    contexto = texto_contexto(completos)
+    faixa = {v: (todos_completos[v].min() * 0.6, todos_completos[v].max() * 1.4) for v in COM_MISSING}
+    medias = {v: float(todos_completos[v].mean()) for v in COM_MISSING}
+    print(f'n={N} | contexto: {len(completos)} de {len(todos_completos)} linhas completas do treino '
+          f'(~{tokens_por_linha:.1f} tokens/linha, ~{len(completos) * tokens_por_linha:.0f} tokens; '
+          f'num_ctx={args.contexto}). Modelo: {args.modelo}')
 
     cache = ler_cache()
     pendentes = dados[dados[COM_MISSING].isna().any(axis=1)]
@@ -208,7 +237,9 @@ def main():
         'metodo': f'LLM local ({args.modelo}) com o conjunto de dados como contexto + OLS',
         'config': {'modelo': args.modelo, 'num_ctx': args.contexto, 'temperatura': args.temperatura,
                    'pensar': args.pensar, 'linhas_contexto': int(len(completos)),
-                   'tokens_contexto_aprox': len(contexto) // 3},
+                   'linhas_completas_treino': int(len(todos_completos)),
+                   'tokens_por_linha': float(tokens_por_linha),
+                   'tokens_contexto_aprox': int(len(completos) * tokens_por_linha)},
         'execucao': {'chamadas': len(usados), 'falhas': sum(u['falhou'] for u in usados),
                      'retentativas': sum(u['tentativas'] - 1 for u in usados),
                      'segundos_total': float(np.sum(tempos)), 'segundos_medio': float(np.mean(tempos)),

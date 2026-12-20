@@ -1,5 +1,7 @@
 """
-Gera o PDF com os resultados dos três métodos: resultados/Relatorio_Missing_Data.pdf
+Gera o PDF com os resultados dos três métodos: resultados/n<N>/Relatorio_Missing_Data_n<N>.pdf
+
+Uso: python gerar_relatorio.py  (ou --n 300 para outro tamanho de amostra)
 Lê resultados/metodo1.json, metodo2.json e (se existir) metodo3.json.
 Requer: reportlab, matplotlib, pandas, numpy.
 """
@@ -19,7 +21,7 @@ from reportlab.lib.units import cm
 from reportlab.platypus import (Image, KeepTogether, PageBreak, Paragraph, Preformatted, SimpleDocTemplate,
                                 Spacer, Table, TableStyle)
 
-from comum import ALVO, COM_MISSING, DADOS, FIGURAS, RESULTADOS, carregar
+from comum import ALVO, COM_MISSING, DADOS, FIGURAS, N, N_TESTE, N_TREINO, RESULTADOS, carregar
 
 COR = {'m1': '#2a6fdb', 'm2': '#d9822b', 'm3': '#7b3fbf', 'base': '#8a8f98'}
 NOMES_TERMOS = {'const': 'intercepto', 'idade': 'idade', 'sexo_M': 'sexo (M)', 'fumante': 'fumante',
@@ -149,11 +151,98 @@ def bootstrap_diferenca(e_a, e_b, n=5000, semente=1):
     return float(np.sqrt((e_a ** 2).mean()) - np.sqrt((e_b ** 2).mean())), *np.percentile(d, [2.5, 97.5])
 
 
+def texto_contexto_m3(m3):
+    if not m3:
+        return '<b>as linhas completas do treino</b> (ou o máximo delas que couber na janela de contexto)'
+    cf = m3['config']
+    total = cf.get('linhas_completas_treino', cf['linhas_contexto'])
+    if cf['linhas_contexto'] >= total:
+        return f'<b>todas as {total} linhas completas do treino</b>'
+    return f'<b>{cf["linhas_contexto"]} das {total} linhas completas do treino</b>, sorteadas ao acaso'
+
+
+def limite_contexto_m3(m3):
+    if not m3:
+        return ''
+    cf = m3['config']
+    if cf['linhas_contexto'] >= cf.get('linhas_completas_treino', cf['linhas_contexto']):
+        return ''
+    return (f' Nem todas as linhas cabem na janela de contexto do modelo (num_ctx = {f(cf["num_ctx"], 0)} tokens; '
+            f'cada linha ocupa cerca de {f(cf["tokens_por_linha"], 1)} tokens), enquanto a regressão e o bootstrap '
+            'usam todas. Essa é uma limitação real da abordagem: o "aprendizado" do LLM não escala com o tamanho do '
+            'conjunto de dados.')
+
+
+def texto_ganho_por_variavel(media, m1):
+    ganho = {v: 1 - m1[v]['rmse_relativo_dp'] / media[v]['rmse_relativo_dp'] for v in COM_MISSING}
+    ordem = sorted(COM_MISSING, key=lambda v: -ganho[v])
+    partes = ', '.join(f'{v} {ganho[v] * 100:.0f}%' for v in ordem)
+    texto = f'Redução do erro da regressão em relação à média, por variável: {partes}.'
+    fracas = [v for v in COM_MISSING if ganho[v] < 0.05]
+    if fracas:
+        texto += (f' Em {", ".join(fracas)} as demais variáveis explicam pouco com esta amostra, e nenhum método '
+                  'supera muito a média.')
+    return texto
+
+
+def secao_tamanhos():
+    """Compara os resultados de todos os tamanhos de amostra já rodados (pastas resultados/n<N>)."""
+    rodadas = []
+    for pasta in (RESULTADOS.parent).glob('n*'):
+        if not pasta.name[1:].isdigit():
+            continue
+        js = {m: (json.loads((pasta / f'{m}.json').read_text(encoding='utf-8'))
+                  if (pasta / f'{m}.json').exists() else None) for m in ('metodo1', 'metodo2', 'metodo3')}
+        if js['metodo1'] and js['metodo2']:
+            rodadas.append((int(pasta.name[1:]), js))
+    if len(rodadas) < 2:
+        return []
+    rodadas.sort(key=lambda r: r[0])
+    linhas = [['n', 'Método', 'RMSE/DP IMC', 'RMSE/DP colest.', 'RMSE/DP glicose', 'RMSE previsão', 'R²']]
+    for n, js in rodadas:
+        base = js['metodo1']['linha_de_base']
+        itens = [('Média', base['media']['imputacao'], base['media']['previsao']),
+                 ('M1 Regressão', js['metodo1']['imputacao'], js['metodo1']['previsao']),
+                 ('M2 Bootstrap', js['metodo2']['imputacao'], js['metodo2']['previsao'])]
+        if js['metodo3']:
+            itens.append(('M3 Qwen3 (IA)', js['metodo3']['imputacao'], js['metodo3']['previsao']))
+        itens.append(('Oráculo', None, base['oraculo']['previsao']))
+        for nome, imp, prev in itens:
+            linhas.append([f(n, 0), nome] + ([f(imp[v]['rmse_relativo_dp'], 3) for v in COM_MISSING] if imp
+                                              else ['-'] * 3) + [f(prev['rmse']), f(prev['r2'], 3)])
+    return [P('9. Efeito do tamanho da amostra', 'h1'),
+            P('Resultados de todas as rodadas já feitas neste projeto, uma por tamanho de amostra (mesma semente '
+              'e mesmo mecanismo de ausência). O RMSE/DP permite comparar entre tamanhos: 1,000 equivale a chutar a '
+              'média. Com amostras maiores os coeficientes de imputação ficam mais precisos e os testes ganham poder '
+              'para distinguir os métodos.'),
+            tabela(linhas, [1.4 * cm, 3.2 * cm, 2.3 * cm, 2.5 * cm, 2.5 * cm, 2.4 * cm, 1.6 * cm]),
+            Spacer(1, 6), P(texto_evolucao(rodadas))]
+
+
+def texto_evolucao(rodadas):
+    def media_rel(imp):
+        return float(np.mean([imp[v]['rmse_relativo_dp'] for v in COM_MISSING]))
+    (n0, a), (n1, b) = rodadas[0], rodadas[-1]
+    partes = [f'regressão de {f(media_rel(a["metodo1"]["imputacao"]), 3)} para '
+              f'{f(media_rel(b["metodo1"]["imputacao"]), 3)}',
+              f'bootstrap de {f(media_rel(a["metodo2"]["imputacao"]), 3)} para '
+              f'{f(media_rel(b["metodo2"]["imputacao"]), 3)}']
+    if a['metodo3'] and b['metodo3']:
+        partes.append(f'Qwen3 de {f(media_rel(a["metodo3"]["imputacao"]), 3)} para '
+                      f'{f(media_rel(b["metodo3"]["imputacao"]), 3)}')
+    return (f'<b>Leitura.</b> De n = {f(n0, 0)} para n = {f(n1, 0)}, o RMSE/DP médio das três variáveis foi: '
+            + '; '.join(partes) + '. Os métodos estatísticos aproveitam toda a amostra adicional para estimar '
+            'melhor as relações; o LLM recebe apenas o que cabe na janela de contexto e não ajusta parâmetros, '
+            'então não ganha na mesma proporção.')
+
+
 # ------------------------------------------------------------------------------------ relatório
 def main():
     m1, m2, m3 = ler('metodo1.json'), ler('metodo2.json'), ler('metodo3.json')
     if not (m1 and m2):
-        raise SystemExit('Rode antes 01_regressao.py e 02_bootstrap.py.')
+        raise SystemExit(f'Rode antes 01_regressao.py --n {N} e 02_bootstrap.py --n {N}.')
+    B = m2['B']
+    pct_aus = {v: 100 * m1['exploracao']['ausentes'][v] / N for v in COM_MISSING}
     base = m1['linha_de_base']
     dados, verdade = carregar()
     treino = dados.conjunto == 'treino'
@@ -209,7 +298,7 @@ def main():
     el = []
     el += [Spacer(1, 1.5 * cm), P('IA para preencher dados ausentes?', 'titulo'),
            P('Regressão, bootstrap e um modelo de linguagem local (Qwen3 14B via Ollama) comparados num '
-             f'conjunto de dados fictício &nbsp;·&nbsp; {date.today().strftime("%d/%m/%Y")}', 'sub')]
+             f'conjunto de dados fictício com n = {f(N, 0)} &nbsp;·&nbsp; {date.today().strftime("%d/%m/%Y")}', 'sub')]
 
     el += [P('1. Objetivo e hipótese', 'h1'),
            P('Dados ausentes (<i>missing data</i>) são um problema clássico da estatística. As técnicas usuais '
@@ -224,20 +313,20 @@ def main():
 
     ex = m1['exploracao']
     el += [P('2. Os dados', 'h1'),
-           P(f'Foram simuladas 300 pessoas (240 de treino, 60 de teste) com sete variáveis explicativas e uma '
+           P(f'Foram simuladas {f(N, 0)} pessoas ({f(N_TREINO, 0)} de treino, {f(N_TESTE, 0)} de teste) com sete variáveis explicativas e uma '
              f'resposta, a pressão arterial sistólica (mmHg). As relações verdadeiras são conhecidas porque os '
              f'dados foram gerados por nós (arquivo <font face="Courier">gerar_dados.py</font>). Três variáveis '
              f'numéricas têm ausência: IMC ({ex["ausentes"]["imc"]} valores), colesterol '
              f'({ex["ausentes"]["colesterol"]}) e glicose ({ex["ausentes"]["glicose"]}), atingindo '
-             f'{ex["linhas_com_ausencia"]} das 300 linhas ({ex["linhas_com_ausencia"] / 3:.0f}%).'),
+             f'{ex["linhas_com_ausencia"]} das {f(N, 0)} linhas ({100 * ex["linhas_com_ausencia"] / N:.0f}%).'),
            tabela([['Variável', 'Tipo', 'Ausência', 'Descrição'],
                    ['idade', 'numérica', '-', 'anos (25 a 75)'],
                    ['sexo', 'categórica', '-', 'F / M'],
                    ['fumante', 'binária', '-', '0 = não, 1 = sim'],
                    ['atividade_h_sem', 'numérica', '-', 'horas de atividade física por semana'],
-                   ['imc', 'numérica', f'{ex["ausentes"]["imc"]} (11%)', 'kg/m²; falta mais em pessoas mais velhas'],
-                   ['colesterol', 'numérica', f'{ex["ausentes"]["colesterol"]} (16%)', 'mg/dL; falta mais em fumantes'],
-                   ['glicose', 'numérica', f'{ex["ausentes"]["glicose"]} (13%)', 'mg/dL; falta mais em sedentários'],
+                   ['imc', 'numérica', f'{ex["ausentes"]["imc"]} ({pct_aus["imc"]:.0f}%)', 'kg/m²; falta mais em pessoas mais velhas'],
+                   ['colesterol', 'numérica', f'{ex["ausentes"]["colesterol"]} ({pct_aus["colesterol"]:.0f}%)', 'mg/dL; falta mais em fumantes'],
+                   ['glicose', 'numérica', f'{ex["ausentes"]["glicose"]} ({pct_aus["glicose"]:.0f}%)', 'mg/dL; falta mais em sedentários'],
                    ['pressao_sistolica', 'numérica', '-', 'mmHg; variável a prever']],
                   [3.4 * cm, 2.2 * cm, 2.4 * cm, 8.5 * cm]),
            Spacer(1, 6),
@@ -265,7 +354,7 @@ def main():
              'da variável: 1,00 equivale a chutar a média; quanto menor, melhor.'),
            P('<b>Qualidade da previsão</b>: o modelo de previsão é sempre o mesmo, uma regressão linear (MQO): '
              '<font face="Courier">pressão ~ idade + sexo + fumante + atividade + IMC + colesterol + glicose</font>, '
-             'ajustada nos 240 de treino já preenchidos e avaliada nos 60 de teste (RMSE, MAE e R²). Os ausentes do '
+             f'ajustada nos {f(N_TREINO, 0)} de treino já preenchidos e avaliada nos {f(N_TESTE, 0)} de teste (RMSE, MAE e R²). Os ausentes do '
              'teste também são preenchidos, usando apenas o que foi aprendido no treino.'),
            P('<b>Referências</b>: (a) <i>casos completos</i>, que descarta as linhas incompletas; (b) <i>média</i>, que '
              'preenche com a média do treino; (c) <i>oráculo</i>, que usa os dados verdadeiros sem ausência, o '
@@ -277,12 +366,12 @@ def main():
     cc, mp = m1['casos_completos'], m1['modelo_previsao']
     el += [P('4. Método 1: imputação por regressão', 'h1'),
            P('<b>Passo 1. Regressão pertinente com os casos completos.</b> Antes de imputar, ajustamos a regressão '
-             f'da pressão só nas {cc["n"]} linhas de treino sem ausência (de 240). Ela mostra quais variáveis importam e '
+             f'da pressão só nas {cc["n"]} linhas de treino sem ausência (de {f(N_TREINO, 0)}). Ela mostra quais variáveis importam e '
              f'serve de diagnóstico inicial (R² = {f(cc["r2"], 3)}; R² ajustado = {f(cc["r2_ajustado"], 3)}).'),
            tabela(tabela_coefs(cc['coeficientes']), [3.2 * cm, 2.2 * cm, 2.6 * cm, 2.2 * cm, 4.2 * cm]),
            Spacer(1, 6),
            P('Descartar linhas joga fora '
-             f'{240 - cc["n"]} observações ({(240 - cc["n"]) / 2.4:.0f}% do treino) e, sob MAR, pode enviesar os '
+             f'{N_TREINO - cc["n"]} observações ({100 * (N_TREINO - cc["n"]) / N_TREINO:.0f}% do treino) e, sob MAR, pode enviesar os '
              'coeficientes. Por isso imputamos.'),
            P('<b>Passo 2. Modelos de imputação (regressão encadeada).</b> Para cada variável com ausência ajustamos '
              'uma regressão dela contra todas as outras explicativas: as completas e as demais com ausência. '
@@ -298,7 +387,7 @@ def main():
            tabela(tabela_imput(m1['imputacao']), [3 * cm, 2.3 * cm, 2 * cm, 2 * cm, 2 * cm, 2.4 * cm])]
     el += figura('m1_imputado_vs_verdade.png', 16, 'Figura 2 - Valores imputados pela regressão contra os '
                  'verdadeiros. Os pontos ficam numa faixa estreita: a imputação determinística "encolhe" a variabilidade.')
-    el += [P('<b>Passo 4. Regressão de previsão nos dados preenchidos.</b> Com o treino completo (240 linhas), '
+    el += [P(f'<b>Passo 4. Regressão de previsão nos dados preenchidos.</b> Com o treino completo ({f(N_TREINO, 0)} linhas), '
              f'ajustamos o modelo de previsão: R² = {f(mp["r2"], 3)}, R² ajustado = {f(mp["r2_ajustado"], 3)}, '
              f'erro-padrão residual = {f(mp["sigma"], 2)} mmHg, teste F p {fp(mp["f_p"])}.'),
            tabela(tabela_coefs(mp['coeficientes'], [('VIF', lambda c: f(mp['vif'][c['termo']], 2)
@@ -312,7 +401,7 @@ def main():
              f'({"compatível com" if mp["shapiro_p"] > 0.05 else "desvio da"} normalidade).')]
     el += figura('m1_diagnostico.png', 13, 'Figura 3 - Resíduos do modelo de previsão (Método 1).')
     pv = m1['previsao']
-    el += [P('<b>Passo 5. Previsão no teste.</b> Os 60 pacientes de teste têm seus ausentes preenchidos pelas '
+    el += [P(f'<b>Passo 5. Previsão no teste.</b> Os {f(N_TESTE, 0)} pacientes de teste têm seus ausentes preenchidos pelas '
              'equações do passo 2 e, em seguida, a pressão é prevista. Resultado: '
              f'RMSE = {f(pv["rmse"])} mmHg, MAE = {f(pv["mae"])} mmHg, R² = {f(pv["r2"], 3)}. '
              f'O intervalo de previsão de 95% contém a pressão real em {pv["cobertura_ip95"] * 100:.0f}% dos casos.')]
@@ -323,23 +412,23 @@ def main():
            P('A imputação do Método 1 trata o valor preenchido como se fosse conhecido com certeza. O bootstrap '
              'corrige isso gerando muitas versões plausíveis dos dados e combinando-as. É a lógica da '
              '<i>imputação múltipla</i>.'),
-           P(f'<b>Passo 1. Reamostragem.</b> Sorteamos, com reposição, 240 linhas do treino; repetimos '
+           P(f'<b>Passo 1. Reamostragem.</b> Sorteamos, com reposição, {f(N_TREINO, 0)} linhas do treino; repetimos '
              f'B = {m2["B"]} vezes. Cada amostra bootstrap dá coeficientes de imputação ligeiramente diferentes, '
              'refletindo a incerteza sobre as equações.'),
            P('<b>Passo 2. Imputação estocástica.</b> Em cada amostra ajustamos a mesma regressão encadeada do '
              'Método 1 e preenchemos os ausentes do treino e do teste originais com o valor previsto <b>mais um '
              'resíduo sorteado</b> do próprio modelo. Isso devolve aos dados preenchidos a variabilidade natural '
              'que a reta sozinha apaga.'),
-           P('<b>Passo 3. Combinação das imputações.</b> Cada célula ausente terá 200 valores; usamos a média '
+           P(f'<b>Passo 3. Combinação das imputações.</b> Cada célula ausente terá {B} valores; usamos a média '
              'como estimativa e os percentis 2,5% e 97,5% como intervalo de 95%. Como sabemos a verdade, '
              'verificamos a <b>cobertura</b>: a fração de células em que o valor real caiu dentro do intervalo, '
              'que deveria ficar perto de 95%.'),
            tabela(tabela_imput(m2['imputacao'], extra=True),
                   [2.4 * cm, 1.8 * cm, 1.6 * cm, 1.6 * cm, 1.6 * cm, 2 * cm, 2.6 * cm, 2.4 * cm])]
-    el += figura('m2_imputado_vs_verdade.png', 16, 'Figura 4 - Imputação bootstrap: média das 200 imputações e '
+    el += figura('m2_imputado_vs_verdade.png', 16, f'Figura 4 - Imputação bootstrap: média das {B} imputações e '
                  'intervalo de 95% de cada célula, contra o valor verdadeiro.')
-    el += [P('<b>Passo 4. Regressão de previsão em cada versão e regras de Rubin.</b> Ajustamos a regressão da '
-             'pressão em cada uma das 200 versões preenchidas do treino. Os coeficientes são combinados pelas '
+    el += [P(f'<b>Passo 4. Regressão de previsão em cada versão e regras de Rubin.</b> Ajustamos a regressão da '
+             'pressão em cada uma das {B} versões preenchidas do treino. Os coeficientes são combinados pelas '
              'regras de Rubin: o erro-padrão final soma a variância <i>dentro</i> de cada ajuste e a variância '
              '<i>entre</i> as versões. A coluna FMI (fração de informação perdida) indica quanto da incerteza de '
              'cada coeficiente vem dos dados ausentes. Também mostramos o IC bootstrap percentil.'),
@@ -349,7 +438,7 @@ def main():
                   [2.7 * cm, 1.6 * cm, 1.9 * cm, 1.7 * cm, 3.3 * cm, 1.2 * cm, 3.3 * cm])]
     el += figura('m2_distribuicao_coeficientes.png', 15, 'Figura 5 - Distribuição bootstrap dos coeficientes das '
                  'variáveis imputadas no modelo de previsão.')
-    el += [P('<b>Passo 5. Previsão no teste.</b> A previsão final de cada paciente é a média das 200 previsões. '
+    el += [P(f'<b>Passo 5. Previsão no teste.</b> A previsão final de cada paciente é a média das {B} previsões. '
              'O intervalo de previsão vem dos percentis das previsões somadas a um resíduo sorteado. '
              f'Resultado: RMSE = {f(pv2["rmse"])} mmHg, MAE = {f(pv2["mae"])} mmHg, R² = {f(pv2["r2"], 3)}; '
              f'cobertura do intervalo de 95% = {pv2["cobertura_ip95"] * 100:.0f}% (largura média '
@@ -358,9 +447,9 @@ def main():
     # ------------------------------------------------------------ Método 3
     el += [P('6. Método 3: imputação com IA (Qwen3 14B local via Ollama)', 'h1'),
            P('<b>Passo 1. Contexto de aprendizado.</b> O modelo não é treinado. Ele recebe no prompt, como tabela '
-             'CSV, <b>todas as linhas completas do treino</b>, com as mesmas colunas usadas pelos outros métodos '
+             f'CSV, {texto_contexto_m3(m3)}, com as mesmas colunas usadas pelos outros métodos '
              '(sem a pressão). Esse é o "aprendizado" com o próprio conjunto de dados, chamado <i>in-context '
-             'learning</i>.'),
+             'learning</i>.' + limite_contexto_m3(m3)),
            P('<b>Passo 2. Uma pergunta por paciente incompleto.</b> Para cada uma das linhas com ausência '
              '(treino e teste), o paciente é enviado com os valores faltantes marcados por "?". A resposta é '
              'forçada a um JSON com exatamente as chaves pedidas, pelo parâmetro <font face="Courier">format</font> '
@@ -402,7 +491,7 @@ def main():
     for nome, chave, _ in metodos:
         linhas.append([nome] + [f(aval[chave][v]['rmse']) for v in COM_MISSING] + [f(rmse_z[chave], 3)])
     el += [tabela(linhas, [4 * cm, 2.4 * cm, 2.4 * cm, 2.4 * cm, 3.2 * cm]), Spacer(1, 8),
-           P('<b>Previsão da pressão no teste</b> (60 pacientes; casos completos só consegue prever '
+           P(f'<b>Previsão da pressão no teste</b> ({f(N_TESTE, 0)} pacientes; casos completos só consegue prever '
              f'{base["casos_completos"]["n_teste_avaliado"]} deles):')]
     linhas = [['Método', 'RMSE (mmHg)', 'MAE (mmHg)', 'R²']]
     for nome, p in prevs.items():
@@ -442,11 +531,10 @@ def main():
     sig_media = difs[('imp', 'media')][1] > 0
     el.append(P(f'<b>Regressão e bootstrap {"preenchem" if sig_media else "tendem a preencher"} melhor que a média.</b> O RMSE padronizado cai de '
                 f'{f(rmse_z["media"], 3)} (média) para {f(rmse_z["m1"], 3)} (regressão), uma diferença '
-                f'{"significativa" if sig_media else "que ainda não é significativa com esta amostra"}. O ganho é '
-                'maior no colesterol e na glicose, que têm preditores fortes; no IMC as demais variáveis explicam '
-                'pouco, e nenhum método supera muito a média.'))
-    el.append(P(f'<b>O bootstrap acerta o mesmo, mas informa a incerteza.</b> A estimativa pontual do bootstrap '
-                f'fica {veredito("m2", "imp")}. Sua vantagem é outra: intervalos de 95% por célula com cobertura '
+                f'{"significativa" if sig_media else "que ainda não é significativa com esta amostra"}. '
+                + texto_ganho_por_variavel(base['media']['imputacao'], m1['imputacao'])))
+    el.append(P(f'<b>O bootstrap acerta o mesmo, mas informa a incerteza.</b> Na estimativa pontual, o bootstrap '
+                f'ficou {veredito("m2", "imp")}. Sua vantagem é outra: intervalos de 95% por célula com cobertura '
                 f'próxima da nominal (IMC {m2["imputacao"]["imc"]["cobertura_ic95"] * 100:.0f}%, colesterol '
                 f'{m2["imputacao"]["colesterol"]["cobertura_ic95"] * 100:.0f}%, glicose '
                 f'{m2["imputacao"]["glicose"]["cobertura_ic95"] * 100:.0f}%) e erros-padrão dos coeficientes que '
@@ -461,41 +549,60 @@ def main():
                     f'Custo: {f(m3["execucao"]["segundos_total"] / 60, 1)} min de GPU e cerca de '
                     f'{f(m3["execucao"]["tokens_prompt_medio"], 0)} tokens por pergunta, contra menos de um segundo '
                     'da regressão. Além disso, a IA não fornece uma medida de incerteza e pode usar conhecimento '
-                    'prévio sobre saúde, e não apenas o que está na tabela.'))
+                    'prévio sobre saúde, e não apenas o que está na tabela.'
+                    + (f' Com n = {f(N, 0)}, só {m3["config"]["linhas_contexto"]} das '
+                       f'{m3["config"]["linhas_completas_treino"]} linhas completas do treino couberam no prompt; '
+                       'a regressão usa todas.'
+                       if m3['config'].get('linhas_completas_treino', 0) > m3['config']['linhas_contexto'] else '')))
     else:
         el.append(P('<b>A hipótese da IA</b> será avaliada aqui assim que a rotina 3 for executada. A comparação e '
                     'os testes pareados acima serão completados automaticamente.'))
-    el.append(P('<b>Sobre a previsão.</b> Com ruído residual em torno de 7 mmHg e apenas 60 pacientes de teste, as '
-                'diferenças de RMSE de previsão entre os métodos são pequenas e, em geral, indistinguíveis do acaso. '
-                'Até o oráculo, com os dados verdadeiros, fica no mesmo patamar. Com cerca de 13% de ausência por '
-                'variável, o maior impacto do método de imputação está na <b>qualidade dos valores preenchidos e da '
-                'inferência</b>, não na precisão preditiva. Para separar melhor os métodos: aumentar a proporção de '
-                'ausência, a amostra de teste, ou repetir o experimento com várias sementes.'))
+    sig_prev = [nome for nome, chave in comparacoes if chave != 'media'
+                and (difs[('prev', chave)][1] > 0 or difs[('prev', chave)][2] < 0)]
+    sigma = m1['modelo_previsao']['sigma']
+    oraculo = base['oraculo']['previsao']['rmse']
+    texto = (f'<b>Sobre a previsão.</b> O ruído residual do modelo é de {f(sigma, 1)} mmHg, e esse é o piso de erro '
+             f'de qualquer método: até o oráculo, com os dados verdadeiros, tem RMSE de {f(oraculo, 2)} mmHg. Com '
+             f'{f(N_TESTE, 0)} pacientes de teste, ')
+    if sig_prev:
+        texto += (f'a diferença de previsão contra a regressão foi significativa para: {", ".join(sig_prev)}, '
+                  'embora pequena em mmHg. ')
+    else:
+        texto += 'nenhuma diferença de previsão contra a regressão foi significativa. '
+    texto += (f'Com {min(pct_aus.values()):.0f}% a {max(pct_aus.values()):.0f}% de ausência por variável, o maior '
+              'impacto do método de imputação está na <b>qualidade dos valores preenchidos e da inferência</b>, não '
+              'na precisão preditiva.')
+    el.append(P(texto))
+    el += secao_tamanhos()
 
     # ------------------------------------------------------------ Apêndice
     el += [P('Apêndice: arquivos e execução', 'h1'),
            tabela([['Arquivo', 'Função'],
-                   ['gerar_dados.py', 'Cria dados/dados_com_missing.csv e dados/dados_verdade.csv'],
+                   ['gerar_dados.py', 'Cria dados/n&lt;N&gt;/dados_com_missing.csv e dados_verdade.csv'],
                    ['comum.py', 'Leitura, imputação encadeada, modelo de previsão e métricas'],
-                   ['01_regressao.py', 'Método 1: resultados/metodo1.json, dados imputados e previsões'],
-                   ['02_bootstrap.py', 'Método 2: resultados/metodo2.json, intervalos por célula e previsões'],
+                   ['01_regressao.py', 'Método 1: resultados/n&lt;N&gt;/metodo1.json, dados imputados e previsões'],
+                   ['02_bootstrap.py', 'Método 2: resultados/n&lt;N&gt;/metodo2.json, intervalos por célula e previsões'],
                    ['03_llm_ollama.py', 'Método 3: chama o Ollama (qwen3:14b); cache em metodo3_cache.jsonl'],
                    ['gerar_relatorio.py', 'Gera este PDF a partir dos resultados'],
                    ['requirements.txt', 'Dependências Python']], [4.2 * cm, 12.3 * cm]),
            Spacer(1, 6),
-           Preformatted('pip install -r requirements.txt\npython gerar_dados.py      # opcional: os dados já estão em dados/\n'
-                        'python 01_regressao.py\npython 02_bootstrap.py\npython 03_llm_ollama.py   # Ollama aberto, '
-                        'modelo qwen3:14b instalado\npython gerar_relatorio.py', S['code'])]
+           P(f'Este relatório usa n = {N}. Todas as rotinas aceitam <font face="Courier">--n</font> para escolher o '
+             'tamanho da amostra; cada tamanho grava em <font face="Courier">dados/n&lt;N&gt;</font> e '
+             '<font face="Courier">resultados/n&lt;N&gt;</font>, sem apagar os anteriores.'),
+           Preformatted(f'pip install -r requirements.txt\npython gerar_dados.py --n {N}\n'
+                        f'python 01_regressao.py --n {N}\npython 02_bootstrap.py --n {N}\n'
+                        f'python 03_llm_ollama.py --n {N}   # Ollama aberto, modelo qwen3:14b instalado\n'
+                        f'python gerar_relatorio.py --n {N}', S['code'])]
 
     def rodape(canvas, doc):
         canvas.saveState()
         canvas.setFont('Helvetica', 8)
         canvas.setFillColor(colors.HexColor('#888888'))
-        canvas.drawString(2 * cm, 1.2 * cm, 'IA para preencher dados ausentes - dados fictícios')
+        canvas.drawString(2 * cm, 1.2 * cm, f'IA para preencher dados ausentes - dados fictícios, n = {N}')
         canvas.drawRightString(A4[0] - 2 * cm, 1.2 * cm, f'página {doc.page}')
         canvas.restoreState()
 
-    destino = RESULTADOS / 'Relatorio_Missing_Data.pdf'
+    destino = RESULTADOS / f'Relatorio_Missing_Data_n{N}.pdf'
     doc = SimpleDocTemplate(str(destino), pagesize=A4, leftMargin=2 * cm, rightMargin=2 * cm,
                             topMargin=1.8 * cm, bottomMargin=1.8 * cm, title='IA para preencher dados ausentes')
     doc.build(el, onFirstPage=rodape, onLaterPages=rodape)

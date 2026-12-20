@@ -10,6 +10,9 @@ Ao final combinamos as B versões:
   - valor imputado = média das B imputações, com intervalo percentil de 95%;
   - coeficientes combinados pelas regras de Rubin (variância dentro + entre imputações);
   - previsão = média das B previsões, com intervalo de previsão por percentis.
+
+Uso: python 02_bootstrap.py          (n = N_PADRAO de comum.py)
+     python 02_bootstrap.py --n 300   (outro tamanho; gere os dados antes com gerar_dados.py --n 300)
 """
 import matplotlib
 matplotlib.use('Agg')
